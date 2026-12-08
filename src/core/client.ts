@@ -1,4 +1,5 @@
 import {
+  type ContractDriftEvent,
   type DriftListener,
   type DriftMode,
   buildDriftEvent,
@@ -28,8 +29,9 @@ export interface EndpointContract<
     string,
     string | number | boolean | undefined
   >,
+  TMethod extends HttpMethod = HttpMethod,
 > {
-  method: HttpMethod;
+  method: TMethod;
   path: string;
   response: ContractSchema<TResponse> | StandardSchemaV1<unknown, TResponse>;
   body?: ContractSchema<TBody> | StandardSchemaV1<unknown, TBody>;
@@ -47,9 +49,10 @@ export function defineContract<
     string,
     string | number | boolean | undefined
   >,
+  TMethod extends HttpMethod = HttpMethod,
 >(
-  contract: EndpointContract<TResponse, TBody, TQuery>,
-): EndpointContract<TResponse, TBody, TQuery> {
+  contract: EndpointContract<TResponse, TBody, TQuery, TMethod>,
+): EndpointContract<TResponse, TBody, TQuery, TMethod> {
   return contract;
 }
 
@@ -68,12 +71,42 @@ export interface ContractRequestOptions<TBody = unknown, TQuery = unknown> {
   fetchInitExtra?: Record<string, unknown>;
 }
 
+export interface ContractRequestHookContext {
+  endpoint: string;
+  method: HttpMethod;
+  url: string;
+  timestamp: string;
+}
+
+export interface ContractResponseHookContext {
+  endpoint: string;
+  method: HttpMethod;
+  url: string;
+  status: number;
+  attempts: number;
+  durationMs: number;
+  drift: ContractDriftEvent | null;
+  headers: Headers;
+}
+
+export interface ContractErrorHookContext {
+  endpoint: string;
+  method: HttpMethod;
+  url: string;
+  attempts: number;
+  durationMs: number;
+  status?: number;
+}
+
 export interface ContractClientConfig {
   baseUrl?: string;
   fetch?: typeof fetch;
   headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>);
   driftMode?: DriftMode;
   onDrift?: DriftListener;
+  onRequest?: (ctx: ContractRequestHookContext) => void;
+  onResponse?: (ctx: ContractResponseHookContext) => void;
+  onError?: (error: ContractFetchError, ctx: ContractErrorHookContext) => void;
   timeoutMs?: number;
   retry?: RetryPolicy;
   dedupeInFlight?: boolean;
@@ -82,6 +115,26 @@ export interface ContractClientConfig {
 export interface ContractClient {
   request<TResponse, TBody = unknown, TQuery extends Record<string, string | number | boolean | undefined> = Record<string, string | number | boolean | undefined>>(
     contract: EndpointContract<TResponse, TBody, TQuery>,
+    options?: ContractRequestOptions<TBody, TQuery>,
+  ): Promise<ContractResult<TResponse>>;
+  get<TResponse, TBody = unknown, TQuery extends Record<string, string | number | boolean | undefined> = Record<string, string | number | boolean | undefined>>(
+    contract: EndpointContract<TResponse, TBody, TQuery, 'GET'>,
+    options?: ContractRequestOptions<TBody, TQuery>,
+  ): Promise<ContractResult<TResponse>>;
+  post<TResponse, TBody = unknown, TQuery extends Record<string, string | number | boolean | undefined> = Record<string, string | number | boolean | undefined>>(
+    contract: EndpointContract<TResponse, TBody, TQuery, 'POST'>,
+    options?: ContractRequestOptions<TBody, TQuery>,
+  ): Promise<ContractResult<TResponse>>;
+  put<TResponse, TBody = unknown, TQuery extends Record<string, string | number | boolean | undefined> = Record<string, string | number | boolean | undefined>>(
+    contract: EndpointContract<TResponse, TBody, TQuery, 'PUT'>,
+    options?: ContractRequestOptions<TBody, TQuery>,
+  ): Promise<ContractResult<TResponse>>;
+  patch<TResponse, TBody = unknown, TQuery extends Record<string, string | number | boolean | undefined> = Record<string, string | number | boolean | undefined>>(
+    contract: EndpointContract<TResponse, TBody, TQuery, 'PATCH'>,
+    options?: ContractRequestOptions<TBody, TQuery>,
+  ): Promise<ContractResult<TResponse>>;
+  delete<TResponse, TBody = unknown, TQuery extends Record<string, string | number | boolean | undefined> = Record<string, string | number | boolean | undefined>>(
+    contract: EndpointContract<TResponse, TBody, TQuery, 'DELETE'>,
     options?: ContractRequestOptions<TBody, TQuery>,
   ): Promise<ContractResult<TResponse>>;
 }
@@ -121,6 +174,28 @@ function buildRequestUrl(
   return combined.includes('?') ? `${combined}&${qs}` : `${combined}?${qs}`;
 }
 
+function safeCallHook<TArgs extends unknown[]>(
+  hook: ((...args: TArgs) => void) | undefined,
+  ...args: TArgs
+): void {
+  if (!hook) return;
+  try {
+    const maybePromise = hook(...args) as unknown;
+    if (
+      maybePromise !== null &&
+      typeof maybePromise === 'object' &&
+      'catch' in maybePromise &&
+      typeof (maybePromise as { catch: unknown }).catch === 'function'
+    ) {
+      (maybePromise as Promise<unknown>).catch(() => {
+        // Lifecycle hooks must never break application requests.
+      });
+    }
+  } catch {
+    // Lifecycle hooks must never break application requests.
+  }
+}
+
 export function createContractClient(
   config: ContractClientConfig = {},
 ): ContractClient {
@@ -135,12 +210,36 @@ export function createContractClient(
     contract: EndpointContract<TResponse, TBody, TQuery>,
     options: ContractRequestOptions<TBody, TQuery>,
   ): Promise<ContractResult<TResponse>> => {
+    const startedAt = Date.now();
     const url = buildRequestUrl(
       config.baseUrl,
       contract.path,
       options.params,
       options.query as Record<string, unknown> | undefined,
     );
+
+    const fail = (
+      error: ContractFetchError,
+      attempts: number,
+      status?: number,
+    ): ContractResult<TResponse> => {
+      safeCallHook(config.onError, error, {
+        endpoint: contract.path,
+        method: contract.method,
+        url,
+        attempts,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        ...(status !== undefined ? { status } : {}),
+      });
+      return { ok: false, error, attempts };
+    };
+
+    safeCallHook(config.onRequest, {
+      endpoint: contract.path,
+      method: contract.method,
+      url,
+      timestamp: new Date(startedAt).toISOString(),
+    });
 
     const driftMode: DriftMode =
       options.driftMode ?? contract.driftMode ?? config.driftMode ?? 'warn-drift';
@@ -167,10 +266,8 @@ export function createContractClient(
         options.body,
       );
       if (!bodyValidation.ok) {
-        return {
-          ok: false,
-          attempts: 0,
-          error: {
+        return fail(
+          {
             kind: 'SCHEMA_VALIDATION_ERROR',
             message: `Request body failed contract validation for ${contract.method} ${contract.path}.`,
             endpoint: contract.path,
@@ -178,7 +275,9 @@ export function createContractClient(
             status: 0,
             issues: bodyValidation.issues,
           },
-        };
+          0,
+          0,
+        );
       }
     }
 
@@ -209,16 +308,15 @@ export function createContractClient(
       };
       if (options.signal) {
         if (options.signal.aborted) {
-          return {
-            ok: false,
-            attempts,
-            error: {
+          return fail(
+            {
               kind: 'ABORTED_ERROR',
               message: `Request aborted before execution: ${contract.method} ${contract.path}`,
               endpoint: contract.path,
               method: contract.method,
             },
-          };
+            attempts,
+          );
         }
         options.signal.addEventListener('abort', onExternalAbort, { once: true });
       }
@@ -270,16 +368,19 @@ export function createContractClient(
             errorBody = undefined;
           }
 
-          const error: ContractFetchError = {
-            kind: 'HTTP_STATUS_ERROR',
-            message: `Unexpected HTTP ${response.status} from ${contract.method} ${contract.path}.`,
-            endpoint: contract.path,
-            method: contract.method,
-            status: response.status,
-            expectedStatuses,
-            body: errorBody,
-          };
-          return { ok: false, error, attempts };
+          return fail(
+            {
+              kind: 'HTTP_STATUS_ERROR',
+              message: `Unexpected HTTP ${response.status} from ${contract.method} ${contract.path}.`,
+              endpoint: contract.path,
+              method: contract.method,
+              status: response.status,
+              expectedStatuses,
+              body: errorBody,
+            },
+            attempts,
+            response.status,
+          );
         }
 
         let parsedBody: unknown = undefined;
@@ -289,10 +390,8 @@ export function createContractClient(
             try {
               parsedBody = JSON.parse(rawText) as unknown;
             } catch {
-              return {
-                ok: false,
-                attempts,
-                error: {
+              return fail(
+                {
                   kind: 'PARSE_ERROR',
                   message: `Invalid JSON response from ${contract.method} ${contract.path}.`,
                   endpoint: contract.path,
@@ -300,7 +399,9 @@ export function createContractClient(
                   status: response.status,
                   rawText: rawText.slice(0, 500),
                 },
-              };
+                attempts,
+                response.status,
+              );
             }
           }
         }
@@ -321,10 +422,8 @@ export function createContractClient(
         emitDriftTelemetry(config.onDrift, driftEvent);
 
         if (!validation.ok) {
-          return {
-            ok: false,
-            attempts,
-            error: {
+          return fail(
+            {
               kind: 'SCHEMA_VALIDATION_ERROR',
               message: `Response failed contract validation for ${contract.method} ${contract.path}.`,
               endpoint: contract.path,
@@ -332,7 +431,9 @@ export function createContractClient(
               status: response.status,
               issues: validation.issues,
             },
-          };
+            attempts,
+            response.status,
+          );
         }
 
         if (
@@ -340,10 +441,8 @@ export function createContractClient(
           driftEvent &&
           driftEvent.unexpectedFields.length > 0
         ) {
-          return {
-            ok: false,
-            attempts,
-            error: {
+          return fail(
+            {
               kind: 'CONTRACT_DRIFT_ERROR',
               message: `Strict drift mode rejected unexpected fields [${driftEvent.unexpectedFields.join(', ')}] on ${contract.method} ${contract.path}.`,
               endpoint: contract.path,
@@ -351,8 +450,21 @@ export function createContractClient(
               status: response.status,
               drift: driftEvent,
             },
-          };
+            attempts,
+            response.status,
+          );
         }
+
+        safeCallHook(config.onResponse, {
+          endpoint: contract.path,
+          method: contract.method,
+          url,
+          status: response.status,
+          attempts,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          drift: driftEvent,
+          headers: response.headers,
+        });
 
         return {
           ok: true,
@@ -371,30 +483,28 @@ export function createContractClient(
             await sleep(computeBackoffDelayMs(attempts - 1, retryPolicy));
             continue;
           }
-          return {
-            ok: false,
-            attempts,
-            error: {
+          return fail(
+            {
               kind: 'TIMEOUT_ERROR',
               message: `Request timed out after ${timeoutMs}ms: ${contract.method} ${contract.path}`,
               endpoint: contract.path,
               method: contract.method,
               timeoutMs,
             },
-          };
+            attempts,
+          );
         }
 
         if (options.signal?.aborted) {
-          return {
-            ok: false,
-            attempts,
-            error: {
+          return fail(
+            {
               kind: 'ABORTED_ERROR',
               message: `Request aborted: ${contract.method} ${contract.path}`,
               endpoint: contract.path,
               method: contract.method,
             },
-          };
+            attempts,
+          );
         }
 
         if (attempts <= maxRetries && canRetryMethod) {
@@ -402,10 +512,8 @@ export function createContractClient(
           continue;
         }
 
-        return {
-          ok: false,
-          attempts,
-          error: {
+        return fail(
+          {
             kind: 'NETWORK_ERROR',
             message:
               err instanceof Error
@@ -415,49 +523,90 @@ export function createContractClient(
             method: contract.method,
             cause: err,
           },
-        };
+          attempts,
+        );
       }
     }
   };
 
-  return {
-    async request<
-      TResponse,
-      TBody = unknown,
-      TQuery extends Record<string, string | number | boolean | undefined> = Record<
-        string,
-        string | number | boolean | undefined
-      >,
-    >(
-      contract: EndpointContract<TResponse, TBody, TQuery>,
-      options: ContractRequestOptions<TBody, TQuery> = {},
-    ): Promise<ContractResult<TResponse>> {
-      const shouldDedupe =
-        (options.dedupe ?? config.dedupeInFlight ?? true) &&
-        (contract.method === 'GET' || contract.method === 'HEAD') &&
-        !options.signal;
+  const request = async <
+    TResponse,
+    TBody = unknown,
+    TQuery extends Record<string, string | number | boolean | undefined> = Record<
+      string,
+      string | number | boolean | undefined
+    >,
+  >(
+    contract: EndpointContract<TResponse, TBody, TQuery>,
+    options: ContractRequestOptions<TBody, TQuery> = {},
+  ): Promise<ContractResult<TResponse>> => {
+    const shouldDedupe =
+      (options.dedupe ?? config.dedupeInFlight ?? true) &&
+      (contract.method === 'GET' || contract.method === 'HEAD') &&
+      !options.signal;
 
-      if (!shouldDedupe) {
-        return execute(contract, options);
-      }
+    if (!shouldDedupe) {
+      return execute(contract, options);
+    }
 
-      const url = buildRequestUrl(
-        config.baseUrl,
-        contract.path,
-        options.params,
-        options.query as Record<string, unknown> | undefined,
+    const url = buildRequestUrl(
+      config.baseUrl,
+      contract.path,
+      options.params,
+      options.query as Record<string, unknown> | undefined,
+    );
+    const dedupeKey = `${contract.method}:${url}`;
+    const existing = inFlight.get(dedupeKey);
+    if (existing) {
+      return existing as Promise<ContractResult<TResponse>>;
+    }
+
+    const promise = execute(contract, options).finally(() => {
+      inFlight.delete(dedupeKey);
+    });
+    inFlight.set(dedupeKey, promise as Promise<ContractResult<unknown>>);
+    return promise;
+  };
+
+  const requestWithMethod = <
+    TMethod extends HttpMethod,
+    TResponse,
+    TBody = unknown,
+    TQuery extends Record<string, string | number | boolean | undefined> = Record<
+      string,
+      string | number | boolean | undefined
+    >,
+  >(
+    expectedMethod: TMethod,
+    contract: EndpointContract<TResponse, TBody, TQuery, TMethod>,
+    options: ContractRequestOptions<TBody, TQuery> = {},
+  ): Promise<ContractResult<TResponse>> => {
+    if (contract.method !== expectedMethod) {
+      return Promise.reject(
+        new Error(
+          `Contract method mismatch: client.${expectedMethod.toLowerCase()}() requires a ${expectedMethod} contract, but received ${contract.method} for ${contract.path}.`,
+        ),
       );
-      const dedupeKey = `${contract.method}:${url}`;
-      const existing = inFlight.get(dedupeKey);
-      if (existing) {
-        return existing as Promise<ContractResult<TResponse>>;
-      }
+    }
+    return request(contract, options);
+  };
 
-      const promise = execute(contract, options).finally(() => {
-        inFlight.delete(dedupeKey);
-      });
-      inFlight.set(dedupeKey, promise as Promise<ContractResult<unknown>>);
-      return promise;
+  return {
+    request,
+    get(contract, options) {
+      return requestWithMethod('GET', contract, options);
+    },
+    post(contract, options) {
+      return requestWithMethod('POST', contract, options);
+    },
+    put(contract, options) {
+      return requestWithMethod('PUT', contract, options);
+    },
+    patch(contract, options) {
+      return requestWithMethod('PATCH', contract, options);
+    },
+    delete(contract, options) {
+      return requestWithMethod('DELETE', contract, options);
     },
   };
 }

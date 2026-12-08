@@ -157,6 +157,123 @@ export async function validateContractSchema<T>(
   };
 }
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_DATE_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:\d{2})?)?$/;
+
+function isValidIsoDate(value: string): boolean {
+  const match = ISO_DATE_REGEX.exec(value);
+  if (!match) return false;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return false;
+  }
+
+  if (match[4] !== undefined && match[5] !== undefined) {
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = match[6] !== undefined ? Number(match[6]) : 0;
+    if (hour > 23 || minute > 59 || second > 59) {
+      return false;
+    }
+    const tz = match[8];
+    if (tz && tz !== 'Z') {
+      const [tzH, tzM] = tz.slice(1).split(':').map(Number);
+      if (tzH === undefined || tzM === undefined || tzH > 23 || tzM > 59) {
+        return false;
+      }
+    }
+  }
+
+  return !Number.isNaN(Date.parse(value));
+}
+
+function stringRefinement(
+  kind: string,
+  expected: string,
+  predicate: (value: string) => boolean,
+): ContractSchema<string> {
+  return makeSchema(kind, (value, path) => {
+    if (typeof value !== 'string') {
+      return {
+        ok: false,
+        issues: [
+          {
+            path,
+            message: `Expected ${expected} at ${path}, received ${describeType(value)}.`,
+            expected,
+            received: describeType(value),
+          },
+        ],
+        unexpectedFields: [],
+      };
+    }
+    if (!predicate(value)) {
+      return {
+        ok: false,
+        issues: [
+          {
+            path,
+            message: `Expected ${expected} at ${path}, received invalid format (${JSON.stringify(value)}).`,
+            expected,
+            received: value,
+          },
+        ],
+        unexpectedFields: [],
+      };
+    }
+    return { ok: true, value, issues: [], unexpectedFields: [] };
+  });
+}
+
+function numberRefinement(
+  kind: string,
+  expected: string,
+  predicate: (value: number) => boolean,
+): ContractSchema<number> {
+  return makeSchema(kind, (value, path) => {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      return {
+        ok: false,
+        issues: [
+          {
+            path,
+            message: `Expected ${expected} at ${path}, received ${describeType(value)}.`,
+            expected,
+            received: describeType(value),
+          },
+        ],
+        unexpectedFields: [],
+      };
+    }
+    if (!predicate(value)) {
+      return {
+        ok: false,
+        issues: [
+          {
+            path,
+            message: `Expected ${expected} at ${path}, received ${String(value)}.`,
+            expected,
+            received: String(value),
+          },
+        ],
+        unexpectedFields: [],
+      };
+    }
+    return { ok: true, value, issues: [], unexpectedFields: [] };
+  });
+}
+
 export const c = {
   string(): ContractSchema<string> {
     return makeSchema('string', (value, path) => {
@@ -178,6 +295,30 @@ export const c = {
     });
   },
 
+  nonEmptyString(): ContractSchema<string> {
+    return stringRefinement(
+      'nonEmptyString',
+      'non-empty string',
+      (value) => value.trim().length > 0,
+    );
+  },
+
+  email(): ContractSchema<string> {
+    return stringRefinement('email', 'email string', (value) =>
+      EMAIL_REGEX.test(value),
+    );
+  },
+
+  uuid(): ContractSchema<string> {
+    return stringRefinement('uuid', 'UUID string', (value) =>
+      UUID_REGEX.test(value),
+    );
+  },
+
+  isoDate(): ContractSchema<string> {
+    return stringRefinement('isoDate', 'ISO-8601 date string', isValidIsoDate);
+  },
+
   number(): ContractSchema<number> {
     return makeSchema('number', (value, path) => {
       if (typeof value === 'number' && Number.isFinite(value)) {
@@ -196,6 +337,16 @@ export const c = {
         unexpectedFields: [],
       };
     });
+  },
+
+  int(): ContractSchema<number> {
+    return numberRefinement('int', 'integer', (value) =>
+      Number.isInteger(value),
+    );
+  },
+
+  positive(): ContractSchema<number> {
+    return numberRefinement('positive', 'positive number', (value) => value > 0);
   },
 
   boolean(): ContractSchema<boolean> {

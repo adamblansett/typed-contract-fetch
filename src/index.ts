@@ -16,12 +16,17 @@ export type {
 
 export {
   buildDriftEvent,
+  createDriftReporter,
   emitDriftTelemetry,
 } from './core/drift.js';
 export type {
   ContractDriftEvent,
+  DriftEndpointSummary,
   DriftListener,
   DriftMode,
+  DriftReporter,
+  DriftReporterOptions,
+  DriftSummary,
 } from './core/drift.js';
 
 export type {
@@ -45,7 +50,10 @@ export {
 export type {
   ContractClient,
   ContractClientConfig,
+  ContractErrorHookContext,
+  ContractRequestHookContext,
   ContractRequestOptions,
+  ContractResponseHookContext,
   EndpointContract,
   ExtendedRequestInit,
   HttpMethod,
