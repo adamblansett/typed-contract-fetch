@@ -7,7 +7,7 @@
   "author": "Adam Blansett",
   "repository": {
     "type": "git",
-    "url": "https://github.com/adamblansett/typed-contract-fetch.git"
+    "url": "git+https://github.com/adamblansett/typed-contract-fetch.git"
   },
   "homepage": "https://github.com/adamblansett/typed-contract-fetch#readme",
   "bugs": {
