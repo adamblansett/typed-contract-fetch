@@ -1,6 +1,6 @@
 {
   "name": "@adamblansett/typed-contract-fetch",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency runtime API contract validation, schema drift detection, retry/timeout policies, and typed error boundaries across Vanilla TS, React, Next.js, Vue 3, and Angular.",
   "type": "module",
   "license": "MIT",
