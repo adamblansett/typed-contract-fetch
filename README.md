@@ -2,6 +2,9 @@
 
 Zero-dependency runtime API contract validation, schema drift detection, retry/timeout policies, and typed error boundaries across Vanilla TypeScript, React, Next.js App Router, Vue 3, and Angular.
 
+> **Important Runtime Contract Disclaimer (No Production Warranty):**
+> `typed-contract-fetch` is an open-source runtime API contract-validation library provided **"as is"**, without warranty of any kind, under the MIT License. Validate schemas, retry policies, timeouts, and error boundaries in staging before production deployment.
+
 ---
 
 ## Features
